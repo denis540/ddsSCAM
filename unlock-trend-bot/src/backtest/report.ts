@@ -116,8 +116,9 @@ export function formatMetrics(title: string, m: Metrics): string {
   const sym = Object.entries(m.bySymbol);
   if (sym.length) {
     const top = sym.slice(0, 5).map(([s, v]) => `${s} $${f(v)}`).join(', ');
-    const worst = sym.slice(-5).map(([s, v]) => `${s} $${f(v)}`).join(', ');
-    lines.push(`Кращі монети: ${top}`, `Гірші монети: ${worst}`);
+    const worst = sym.slice(Math.max(5, sym.length - 5)).map(([s, v]) => `${s} $${f(v)}`).join(', ');
+    lines.push(`Кращі монети: ${top}`);
+    if (worst) lines.push(`Гірші монети: ${worst}`);
   }
   return lines.join('\n');
 }
