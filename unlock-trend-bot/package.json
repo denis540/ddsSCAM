@@ -1,0 +1,40 @@
+{
+  "name": "unlock-trend-bot",
+  "version": "1.0.0",
+  "description": "Бот «Розблокування + Тренд»: бектест, paper, testnet, live",
+  "scripts": {
+    "download": "tsx src/cli.ts download",
+    "funding": "tsx src/cli.ts funding",
+    "backtest": "tsx src/cli.ts backtest",
+    "research": "tsx src/cli.ts research",
+    "paper": "tsx src/cli.ts run --mode paper",
+    "testnet": "tsx src/cli.ts run --mode testnet",
+    "live": "tsx src/cli.ts run --mode live",
+    "halt": "tsx src/cli.ts halt",
+    "reconcile": "tsx src/cli.ts reconcile",
+    "resume": "tsx src/cli.ts resume",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "decimal.js": "^10.6.0",
+    "fflate": "^0.8.3",
+    "ws": "^8.23.1",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  }
+}

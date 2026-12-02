@@ -1,0 +1,8 @@
+# Календар розблокувань для стратегії A. Заповнюється вручну або з DefiLlama / Tokenomist (див. data/README.md).
+# Формат: token,symbol,time_utc,amount_usd,pct_circulating,category
+#   symbol           — тикер на Binance (ARB або ARBUSDT)
+#   time_utc         — ISO 8601 у UTC (2025-03-16T00:00:00Z) або мілісекунди
+#   pct_circulating  — частка від циркулюючої пропозиції у відсотках (1 = 1%)
+#   category         — team | investors | ecosystem
+# Нижче — лише заголовок. Не додавайте вигаданих подій: бектест має йти на перевірених датах.
+token,symbol,time_utc,amount_usd,pct_circulating,category
