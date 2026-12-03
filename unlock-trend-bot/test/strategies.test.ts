@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import {
   entryFillDay,
+  exchangeStopPct,
   exitFillDay,
+  holdCheck,
   liquidationOk,
   liquidationPriceShort,
   positionSize,
@@ -41,6 +43,24 @@ describe('A: правила', () => {
   });
   it('розмір: 1% від $4 000 при стопі 15% ≈ $267', () => {
     expect(positionSize(4000, u)).toBeCloseTo(266.67, 2);
+    expect(positionSize(4000, { ...u, stopMode: 'alt', stopPct: 10 })).toBeCloseTo(400, 6);
+  });
+  it('біржовий стоп: у режимі spread — аварійний, у режимі alt — стоп ТЗ', () => {
+    expect(exchangeStopPct(u)).toBe(u.emergencyStopPct);
+    expect(exchangeStopPct({ ...u, stopMode: 'alt' })).toBe(u.stopPct);
+  });
+  it('перевірка пари: збиток пари, а не ціни альта', () => {
+    const base = { entry: 10, qty: 30, btcEntry: 100, btcQty: 3, fundingToday: [], params: u };
+    // альт +15%, BTC +15%: пара в нулі → тримаємо
+    expect(holdCheck({ ...base, altClose: 11.5, btcClose: 115 })).toBeNull();
+    // альт +16% проти рівного BTC → стоп пари (15%)
+    expect(holdCheck({ ...base, altClose: 11.6, btcClose: 100 })).toBe('spread-stop');
+    // фандинг: шорт платить 0,2% за виплату
+    expect(holdCheck({ ...base, altClose: 10, btcClose: 100, fundingToday: [{ time: 0, rate: -0.002 }] })).toBe('funding');
+    expect(holdCheck({ ...base, altClose: 10, btcClose: 100, fundingToday: [{ time: 0, rate: 0.002 }] })).toBeNull();
+  });
+  it('вихід до події: exitDaysAfter < 0', () => {
+    expect(exitFillDay(ev(), { exitDaysAfter: -1 })).toBe(D0 + 99 * DAY_MS);
   });
   it('ліквідація при 2x не ближча за 2× стоп', () => {
     expect(liquidationOk(100, 15, liquidationPriceShort(100, 2))).toBe(true);
@@ -95,6 +115,13 @@ describe('B: правила', () => {
     const closes = [10, 10, 10, 10, 11, 12, 12, 12, 11.5, 13];
     const s = seriesFromCloses('X', closes);
     expect([...modelStates(s.candles, 4)]).toEqual([0, 0, 0, 0, 1, 1, 1, 1, 0, 1]);
+  });
+  it('вихід як у SFI (midTrail): трейлінг від середини каналу тримає довше, ніж мінімум N/2', () => {
+    const s = seriesFromCloses('X', [10, 10, 10, 10, 11, 12, 13, 12.4, 12]);
+    expect([...modelStates(s.candles, 4, 'close', 'midTrail')]).toEqual([0, 0, 0, 0, 1, 1, 1, 1, 1]);
+    expect([...modelStates(s.candles, 4, 'close', 'lowHalf')]).toEqual([0, 0, 0, 0, 1, 1, 1, 1, 0]);
+    const s2 = seriesFromCloses('Y', [10, 10, 10, 10, 11, 12, 13, 12.4, 11]);
+    expect([...modelStates(s2.candles, 4, 'close', 'midTrail')]).toEqual([0, 0, 0, 0, 1, 1, 1, 1, 0]);
   });
   it('оцінка = частка увімкнених моделей', () => {
     const up = seriesFromCloses('UP', Array.from({ length: 150 }, (_, i) => 100 + i));

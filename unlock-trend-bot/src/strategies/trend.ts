@@ -20,32 +20,55 @@ export type TrendParams = Pick<
   | 'btcFilter'
   | 'btcFilterSma'
   | 'breakoutSource'
+  | 'exitRule'
 >;
 
 /**
  * Стан моделі пробою з вікном N для кожного дня ряду (каузально: state[i] залежить лише від свічок <= i).
  * Вмикається: close_i > max попередніх N днів (без сьогоднішнього).
- * Вимикається: close_i < min попередніх floor(N/2) днів.
+ * Вимикається:
+ *  lowHalf (ТЗ):   close_i < min попередніх floor(N/2) днів;
+ *  midTrail (SFI): close_i < трейлінг-стопу, що стартує від середини каналу N днів і лише піднімається.
  */
-export function modelStates(candles: Candle[], n: number, source: 'close' | 'highlow' = 'close'): Uint8Array {
+export function modelStates(
+  candles: Candle[],
+  n: number,
+  source: 'close' | 'highlow' = 'close',
+  exitRule: 'lowHalf' | 'midTrail' = 'lowHalf',
+): Uint8Array {
   const out = new Uint8Array(candles.length);
   const exitN = Math.max(1, Math.floor(n / 2));
+  const hiOf = (x: Candle) => (source === 'close' ? x.close : x.high);
+  const loOf = (x: Candle) => (source === 'close' ? x.close : x.low);
   let on = 0;
+  let trail = -Infinity;
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i] as Candle;
     if (i >= n) {
       let hi = -Infinity;
+      let loN = Infinity;
       for (let j = i - n; j < i; j++) {
         const x = candles[j] as Candle;
-        hi = Math.max(hi, source === 'close' ? x.close : x.high);
+        hi = Math.max(hi, hiOf(x));
+        loN = Math.min(loN, loOf(x));
       }
-      let lo = Infinity;
-      for (let j = i - exitN; j < i; j++) {
-        const x = candles[j] as Candle;
-        lo = Math.min(lo, source === 'close' ? x.close : x.low);
+      if (exitRule === 'lowHalf') {
+        let lo = Infinity;
+        for (let j = i - exitN; j < i; j++) lo = Math.min(lo, loOf(candles[j] as Candle));
+        if (c.close > hi) on = 1;
+        else if (c.close < lo) on = 0;
+      } else {
+        const mid = (hi + loN) / 2;
+        if (on) {
+          if (c.close < trail) {
+            on = 0;
+            trail = -Infinity;
+          } else trail = Math.max(trail, mid);
+        } else if (c.close > hi) {
+          on = 1;
+          trail = mid;
+        }
       }
-      if (c.close > hi) on = 1;
-      else if (c.close < lo) on = 0;
     }
     out[i] = on;
   }
@@ -56,11 +79,11 @@ export function modelStates(candles: Candle[], n: number, source: 'close' | 'hig
 export class ModelCache {
   private cache = new Map<string, Uint8Array>();
   constructor(private source: 'close' | 'highlow') {}
-  states(s: Series, n: number): Uint8Array {
-    const key = `${s.symbol}|${n}|${s.candles.length}`;
+  states(s: Series, n: number, exitRule: 'lowHalf' | 'midTrail' = 'lowHalf'): Uint8Array {
+    const key = `${s.symbol}|${n}|${s.candles.length}|${exitRule}`;
     let v = this.cache.get(key);
     if (!v) {
-      v = modelStates(s.candles, n, this.source);
+      v = modelStates(s.candles, n, this.source, exitRule);
       this.cache.set(key, v);
     }
     return v;
@@ -68,13 +91,19 @@ export class ModelCache {
 }
 
 /** Оцінка монети на кінець дня t = частка увімкнених моделей (0, 1/3, 2/3, 1). */
-export function scoreAt(s: Series, t: number, p: Pick<TrendParams, 'windows' | 'breakoutSource'>, cache?: ModelCache): number | null {
+export function scoreAt(
+  s: Series,
+  t: number,
+  p: Pick<TrendParams, 'windows' | 'breakoutSource'> & { exitRule?: TrendParams['exitRule'] },
+  cache?: ModelCache,
+): number | null {
+  const rule = p.exitRule ?? 'lowHalf';
   const idx = lastIndexAtOrBefore(s, t);
   if (idx < 0 || (s.candles[idx] as Candle).openTime !== t) return null; // пропуск — не торгуємо
   let on = 0;
   for (const n of p.windows) {
     if (idx < n) continue; // недостатньо історії — модель вимкнена
-    const st = cache ? cache.states(s, n) : modelStates(historyUpTo(s, t, idx + 1), n, p.breakoutSource);
+    const st = cache ? cache.states(s, n, rule) : modelStates(historyUpTo(s, t, idx + 1), n, p.breakoutSource, rule);
     on += cache ? (st[idx] as number) : (st[st.length - 1] as number);
   }
   return on / p.windows.length;

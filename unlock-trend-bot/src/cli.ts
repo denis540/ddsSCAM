@@ -20,6 +20,7 @@ import { computeMetrics, formatChecks, formatMetrics, maxDrawdown, writeReport }
 import {
   assertHoldoutUnused,
   describeRanges,
+  eventsIn,
   gridOf,
   lookaheadAudit,
   markHoldoutUsed,
@@ -35,7 +36,9 @@ import {
   type Selection,
 } from './backtest/research.js';
 import { ModelCache } from './strategies/trend.js';
-import { BinanceFutures, BinanceSpot, keysFromEnv, publicClients } from './exchange/binance.js';
+import { positionSize } from './strategies/unlock.js';
+import { apiRestrictions, BinanceFutures, BinanceSpot, keysFromEnv, publicClients } from './exchange/binance.js';
+import { eventPaths, formatStudy, pathsCsv, windowTable } from './backtest/eventStudy.js';
 import { PaperBook, PaperFutures, PaperSpot } from './exchange/paper.js';
 import type { FuturesApi, SpotApi } from './exchange/types.js';
 import { Runner, type Mode } from './live/runner.js';
@@ -145,6 +148,82 @@ async function cmdBacktest(cfg: Config, a: Record<string, string | boolean | und
   }
 }
 
+async function cmdEventStudy(cfg: Config, a: Record<string, string | boolean | undefined>): Promise<void> {
+  const period = ((a.period as string) ?? 'train') as Period;
+  if (period === 'holdout') throw new Error('Event study на holdout заборонено: це «підглядання» у фінальні дані.');
+  const u = cfg.strategies.unlock;
+  const data = loadUnlockData(cfg);
+  const ranges = unlockRanges(data.events, cfg.periods.unlock.trainFraction, cfg.periods.unlock.validationFraction);
+  const r = ranges[period];
+  const evs = eventsIn(data.events, r).filter((e) => e.pctOfCirculating >= Number(a['min-pct'] ?? 0));
+  log.info(`Event study: ${period} ${isoDay(r.from)} … ${isoDay(r.to)}, подій ${evs.length}`);
+  const res = eventPaths(evs, data.market, {
+    pre: 35,
+    post: 14,
+    betaLookbackDays: u.betaLookbackDays,
+    minAvgDailyQuoteVolume: u.minAvgDailyQuoteVolume,
+    volumeLookbackDays: u.volumeLookbackDays,
+    minHistoryDays: u.minHistoryDays,
+  });
+  const offsets = [-30, -21, -14, -7, -3, -1, 0, 1, 3, 7, 14];
+  const cats = new Set<string>(u.categories);
+  // таблиця вікон — лише для подій, які стратегія справді торгувала б (категорії й розмір з конфігу)
+  const table = windowTable(res, [3, 7, 14, 21, 30], [-3, -1, 0, 1, 3, 7], u.costs, (e) => cats.has(e.category) && e.pctOfCirculating >= u.minUnlockPctOfSupply);
+  const text = formatStudy(res, offsets, table);
+  console.log(text);
+  mkdirSync(cfg.reports.dir, { recursive: true });
+  writeFileSync(join(cfg.reports.dir, `event-study-${period}.txt`), `${text}\n`);
+  writeFileSync(join(cfg.reports.dir, `event-study-${period}-paths.csv`), pathsCsv(res));
+  log.info(`Звіт: ${join(cfg.reports.dir, `event-study-${period}`)}.txt і -paths.csv`);
+}
+
+/** Перевірка перед запуском: мінімальні розміри біржі, режим позицій, права ключа. */
+async function cmdPreflight(cfg: Config, a: Record<string, string | boolean | undefined>): Promise<void> {
+  const mode = modeArg(cfg, a);
+  const pub = publicClients();
+  const out: string[] = [];
+  let ok = true;
+  const u = cfg.strategies.unlock;
+  const t = cfg.strategies.trend;
+  const cap = (s: 'unlock' | 'trend') => (mode === 'live' ? cfg.strategies[s].liveCapital : cfg.strategies[s].capital);
+  if (u.enabled) {
+    const hedge = await pub.futures.rules(u.hedgeSymbol);
+    const short = positionSize(cap('unlock'), u);
+    const lowBeta = 0.8; // нижня типова межа β альта до BTC
+    const fits = short * lowBeta >= hedge.minNotional;
+    const needCap = hedge.minNotional / lowBeta / (short / cap('unlock'));
+    ok &&= fits;
+    out.push(
+      `A: капітал $${cap('unlock')}, шорт ≈ $${short.toFixed(2)}, хедж при β=${lowBeta} ≈ $${(short * lowBeta).toFixed(2)}; мінімум ${u.hedgeSymbol} $${hedge.minNotional}` +
+        (fits ? ' ✔' : ` ✘ — потрібно ≈ $${Math.ceil(needCap)} капіталу або інший хедж`),
+    );
+  }
+  if (t.enabled) {
+    const r = await pub.spot.rules('BTCUSDT');
+    const minTrade = (t.rebalanceMinPctOfCapital / 100) * cap('trend');
+    const fits = minTrade >= r.minNotional;
+    ok &&= fits;
+    out.push(`B: капітал $${cap('trend')}, мінімальна угода $${minTrade.toFixed(2)} (мінімум біржі $${r.minNotional})${fits ? ' ✔' : ' ✘'}`);
+  }
+  if (mode !== 'paper') {
+    const net = mode === 'live' ? 'live' : 'testnet';
+    if (u.enabled) {
+      const f = new BinanceFutures(net, keysFromEnv(net, 'futures'));
+      await f.init();
+      const dual = await f.hedgeModeEnabled();
+      ok &&= !dual;
+      out.push(`Ф'ючерси: режим позицій ${dual ? 'hedge ✘ (потрібен one-way)' : 'one-way ✔'}`);
+    }
+    if (mode === 'live') {
+      const r = await apiRestrictions(keysFromEnv('live', 'spot'));
+      ok &&= !r.enableWithdrawals && r.ipRestrict;
+      out.push(`Ключ: виведення ${r.enableWithdrawals ? 'УВІМКНЕНО ✘' : 'вимкнено ✔'}, обмеження за IP ${r.ipRestrict ? '✔' : 'немає ✘'}`);
+    }
+  }
+  console.log(`${out.join('\n')}\n${ok ? 'Готово до запуску.' : 'Є проблеми — див. ✘.'}`);
+  if (!ok) process.exitCode = 2;
+}
+
 async function cmdResearch(cfg: Config, a: Record<string, string | boolean | undefined>): Promise<void> {
   const strategy = a.strategy as 'unlock' | 'trend';
   if (strategy !== 'unlock' && strategy !== 'trend') throw new Error('--strategy unlock|trend');
@@ -230,6 +309,11 @@ function buildClients(cfg: Config, mode: Mode): { futures: FuturesApi; spot: Spo
 
 async function makeRunner(cfg: Config, mode: Mode): Promise<{ runner: Runner; risk: RiskManager }> {
   if (mode === 'live') {
+    // ключ без права на виведення і з обмеженням за IP — інакше не стартуємо
+    const r = await apiRestrictions(keysFromEnv('live', 'spot'));
+    if (r.enableWithdrawals || !r.ipRestrict) {
+      throw new Error('API-ключ має право на виведення або не обмежений за IP. Виправте в налаштуваннях ключа Binance.');
+    }
     assertLiveCapital({
       unlock: cfg.strategies.unlock.enabled ? cfg.strategies.unlock.liveCapital : undefined,
       trend: cfg.strategies.trend.enabled ? cfg.strategies.trend.liveCapital : undefined,
@@ -304,6 +388,7 @@ async function main(): Promise<void> {
       'force-holdout': { type: 'boolean' },
       'all-futures': { type: 'boolean' },
       'confirm-live': { type: 'boolean' },
+      'min-pct': { type: 'string' },
       once: { type: 'boolean' },
     },
   });
@@ -326,8 +411,12 @@ async function main(): Promise<void> {
       return cmdReconcile(cfg, a);
     case 'resume':
       return cmdResume(cfg, a);
+    case 'event-study':
+      return cmdEventStudy(cfg, a);
+    case 'preflight':
+      return cmdPreflight(cfg, a);
     default:
-      console.log('Команди: download | funding | backtest | research | run | halt | reconcile | resume');
+      console.log('Команди: download | funding | event-study | backtest | research | preflight | run | halt | reconcile | resume');
   }
 }
 

@@ -1,4 +1,4 @@
-import type { Candle } from '../types.js';
+import type { Candle, FundingRate } from '../types.js';
 
 export type OrderSide = 'BUY' | 'SELL';
 
@@ -50,6 +50,8 @@ export interface FuturesApi {
   price(symbol: string): Promise<PriceQuote>;
   klines(symbol: string, limit: number): Promise<Candle[]>;
   lastFundingRate(symbol: string): Promise<number>;
+  /** виплати фандингу з моменту startTime */
+  fundingHistory(symbol: string, startTime: number): Promise<FundingRate[]>;
   rules(symbol: string): Promise<SymbolRules>;
   prepareIsolated(symbol: string, leverage: number): Promise<void>;
   marketOrder(symbol: string, side: OrderSide, qty: number, reduceOnly: boolean): Promise<Fill>;

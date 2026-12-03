@@ -95,7 +95,7 @@ export function unlockParams(cfg: Config, point: GridPoint = {}): UnlockParams {
 
 export function trendParams(cfg: Config, point: GridPoint = {}) {
   const t = cfg.strategies.trend;
-  return { ...t, ...point } as TrendParams & Pick<Config['strategies']['trend'], 'rebalanceMinChangePct' | 'rebalanceMinUsd' | 'emergencyStopPct'>;
+  return { ...t, ...point } as TrendParams & Pick<Config['strategies']['trend'], 'rebalanceMinChangePct' | 'rebalanceMinPctOfCapital' | 'emergencyStopPct'>;
 }
 
 export interface Variant {

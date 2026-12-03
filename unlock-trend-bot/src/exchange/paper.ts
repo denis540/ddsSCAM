@@ -57,6 +57,7 @@ export class PaperFutures implements FuturesApi {
   price = (s: string) => this.md.price(s);
   klines = (s: string, n: number): Promise<Candle[]> => this.md.klines(s, n);
   lastFundingRate = (s: string) => this.md.lastFundingRate(s);
+  fundingHistory = (s: string, from: number) => this.md.fundingHistory(s, from);
   rules = (s: string): Promise<SymbolRules> => this.md.rules(s);
 
   private lev = new Map<string, number>();

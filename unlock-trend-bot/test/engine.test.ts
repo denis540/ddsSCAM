@@ -8,6 +8,8 @@ import { D0, rng, seriesFromCloses } from './helpers.js';
 
 const cfg = loadConfig('config.yaml');
 const u = cfg.strategies.unlock;
+// режим стопу з первинного ТЗ: +15% на ціні альта
+const uAlt = { ...u, stopMode: "alt" as const };
 
 /** BTC: випадковий рух 90 днів, далі рівно. Альт: β=1 до дня 90, далі — задані ціни. */
 function scenario(altTail: (day: number, base: number) => number, days = 140) {
@@ -25,8 +27,8 @@ function scenario(altTail: (day: number, base: number) => number, days = 140) {
 }
 
 const event: UnlockEvent = { token: 'A', symbol: 'ALTUSDT', time: D0 + 110 * DAY_MS, amountUsd: 1e8, pctOfCirculating: 3, category: 'investors' };
-const run = (perps: Map<string, Series>, btc: Series, opts = {}, funding = new Map<string, FundingRate[]>()) =>
-  simulateUnlock({ events: [event], market: { perps, btc, funding }, params: u, costs: u.costs, capital: 4000, from: D0 + 95 * DAY_MS, to: D0 + 115 * DAY_MS, opts });
+const run = (perps: Map<string, Series>, btc: Series, opts = {}, funding = new Map<string, FundingRate[]>(), params: typeof u = uAlt) =>
+  simulateUnlock({ events: [event], market: { perps, btc, funding }, params, costs: u.costs, capital: 4000, from: D0 + 95 * DAY_MS, to: D0 + 115 * DAY_MS, opts });
 
 describe('бектест A', () => {
   it('шорт за 7 днів, вихід через 1 день після; результат = валовий − комісії − фандинг', () => {
@@ -157,5 +159,68 @@ describe('звіт', () => {
     expect(m.trades).toBe(1);
     expect(m.winRatePct).toBe(100);
     expect(m.byYear['2021']?.trades).toBe(1);
+  });
+});
+
+describe('бектест A: стоп пари, фандинг, вихід до події', () => {
+  const uSpread = { ...u, stopMode: 'spread' as const, spreadStopPct: 15, emergencyStopPct: 20 };
+
+  /** BTC і альт з окремими «хвостами» після дня 90 */
+  function scenario2(btcTail: (i: number, b: number) => number, altTail: (i: number, a: number) => number, days = 140) {
+    const r = rng(42);
+    const btc: number[] = [];
+    let p = 100;
+    for (let i = 0; i < days; i++) {
+      if (i < 90) p *= 1 + (r() - 0.5) * 0.04;
+      btc.push(i < 90 ? p : btcTail(i, btc[89] as number));
+    }
+    const a89 = (10 * (btc[89] as number)) / 100;
+    const alt = btc.map((b, i) => (i < 90 ? (10 * b) / 100 : altTail(i, a89)));
+    const btcS = seriesFromCloses('BTCUSDT', btc, D0, { quoteVolume: 1e10 });
+    const altS = seriesFromCloses('ALTUSDT', alt, D0, { quoteVolume: 50e6 });
+    return { btc: btcS, perps: new Map<string, Series>([['ALTUSDT', altS], ['BTCUSDT', btcS]]) };
+  }
+
+  it('стоп пари: альт виріс на 17% проти рівного BTC → вихід наступного дня', () => {
+    const { perps, btc } = scenario2((_, b) => b, (i, a) => (i < 106 ? a : a * 1.17));
+    const t = run(perps, btc, {}, new Map(), uSpread).trades[0]!;
+    expect(t.exitReason).toBe('spread-stop');
+    expect(t.exitTime).toBe(D0 + 107 * DAY_MS);
+  });
+
+  it('ринок виріс разом (альт і BTC +15%): стоп на альті вибиває, стоп пари — ні', () => {
+    const { perps, btc } = scenario2((i, b) => (i < 104 ? b : b * 1.15), (i, a) => (i < 104 ? a : a * 1.15));
+    expect(run(perps, btc, {}, new Map(), uAlt).trades[0]!.exitReason).toBe('stop');
+    const t = run(perps, btc, {}, new Map(), uSpread).trades[0]!;
+    expect(t.exitReason).toBe('rule');
+    expect(Math.abs(t.gross)).toBeLessThan(10); // хедж компенсував рух
+  });
+
+  it('аварійний стоп на біржі при гепі +25%', () => {
+    const { perps, btc } = scenario2((_, b) => b, (i, a) => (i < 105 ? a : a * 1.25));
+    const c = perps.get('ALTUSDT')!.candles[105]!;
+    c.open = c.close;
+    expect(run(perps, btc, {}, new Map(), uSpread).trades[0]!.exitReason).toBe('emergency-stop');
+  });
+
+  it('фандинг проти шорту понад поріг під час утримання → вихід', () => {
+    const { perps, btc } = scenario2((_, b) => b, (_, a) => a);
+    const rates = [{ time: D0 + 105 * DAY_MS + 8 * 3600_000, rate: -0.002 }];
+    const t = run(perps, btc, {}, new Map([['ALTUSDT', rates]]), uSpread).trades[0]!;
+    expect(t.exitReason).toBe('funding');
+    expect(t.exitTime).toBe(D0 + 106 * DAY_MS);
+    expect(t.funding).toBeGreaterThan(0); // шорт заплатив
+  });
+
+  it('вихід за день ДО розблокування (exitDaysAfter = −1)', () => {
+    const { perps, btc } = scenario2((_, b) => b, (_, a) => a);
+    const t = run(perps, btc, {}, new Map(), { ...uSpread, exitDaysAfter: -1 }).trades[0]!;
+    expect(t.exitReason).toBe('rule');
+    expect(t.exitTime).toBe(D0 + 109 * DAY_MS);
+  });
+
+  it('розмір позиції в режимі spread рахується від spreadStopPct', () => {
+    const { perps, btc } = scenario2((_, b) => b, (_, a) => a);
+    expect(run(perps, btc, {}, new Map(), { ...uSpread, spreadStopPct: 10 }).trades[0]!.notional).toBeCloseTo(400, 6);
   });
 });

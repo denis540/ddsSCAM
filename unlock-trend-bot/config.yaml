@@ -28,7 +28,14 @@ strategies:
     categories: [team, investors] # ecosystem пропускаємо
     entryDaysBefore: 7
     exitDaysAfter: 1
-    stopPct: 15                   # стоп +15% від входу по альткоїну
+    # Стоп. spread (рекомендовано): виходимо, коли ПАРА (шорт альта + лонг BTC) втратила spreadStopPct%
+    # від розміру шорту за закриттям дня; на біржі стоїть аварійний стоп на альті emergencyStopPct.
+    # alt (як у первинному ТЗ): стоп stopPct% на ціні самого альта.
+    stopMode: spread
+    stopPct: 15                   # для stopMode: alt
+    spreadStopPct: 15             # для stopMode: spread; від нього рахується розмір позиції
+    emergencyStopPct: 20          # для stopMode: spread; при плечі 2x ліквідація ≈ +49% ≥ 2 × 20%
+    maxFundingDuringHoldPct: 0.1  # вихід, якщо під час утримання шорт заплатив > 0,1% за одну виплату
     betaLookbackDays: 60
     minHistoryDays: 60
     minAvgDailyQuoteVolume: 20000000  # $20 млн
@@ -42,12 +49,14 @@ strategies:
       feePct: 0.05                # з кожного боку, на обох ногах
       altSlippagePct: 0.10
       btcSlippagePct: 0.03
+    # Сітка навмисно невелика: подій мало, а 200+ комбінацій майже гарантують «підгонку».
+    # Вікна входу/виходу й категорії спершу дивимось у npm run event-study (лише train).
+    # exitDaysAfter: -1 = вихід за день ДО розблокування.
     grid:
-      minUnlockPctOfSupply: [0.5, 1, 2]
-      entryDaysBefore: [3, 7, 14]
-      exitDaysAfter: [0, 1, 3, 7]
-      stopPct: [10, 15, 20]
-      categories: [[team, investors], [team, investors, ecosystem]]
+      minUnlockPctOfSupply: [1, 2]
+      entryDaysBefore: [7, 14, 30]
+      exitDaysAfter: [-1, 0, 1]
+      spreadStopPct: [10, 15, 20]
 
   trend:
     enabled: true
@@ -61,7 +70,8 @@ strategies:
     universeSize: 20
     universeLookbackDays: 30
     rebalanceMinChangePct: 25
-    rebalanceMinUsd: 50
+    rebalanceMinPctOfCapital: 1.25  # мінімальна угода: 1,25% капіталу = $50 при $4 000
+    exitRule: lowHalf             # lowHalf (ТЗ) | midTrail (трейлінг від середини каналу, як у дослідженні SFI)
     emergencyStopPct: 20          # аварійний стоп на біржі −20% від входу
     btcFilter: false              # нові входи лише коли BTC > SMA(100)
     btcFilterSma: 100
@@ -74,6 +84,7 @@ strategies:
       riskPerAtrPct: [0.25, 0.5, 1]
       maxPerCoinPct: [10, 20, 30]
       btcFilter: [false, true]
+      # exitRule: [lowHalf, midTrail]   # розкоментуйте, щоб порівняти з виходом як у SFI
 
 # Періоди. Ніколи не випадково — тільки за часом.
 periods:

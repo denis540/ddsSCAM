@@ -8,7 +8,7 @@
  */
 import type { UnlockConfig, TrendConfig } from '../config.js';
 import { candleAt } from '../data/load.js';
-import { selectEntries, stopPriceShort, type UnlockMarket, type UnlockParams } from '../strategies/unlock.js';
+import { holdCheck, selectEntries, stopPriceShort, type HoldExit, type UnlockMarket, type UnlockParams } from '../strategies/unlock.js';
 import { ModelCache, needsRebalance, selectUniverse, targetWeights, universeAsOf, type TrendParams } from '../strategies/trend.js';
 import type { Candle, FundingRate, Series, UnlockEvent } from '../types.js';
 import { D, Decimal, ZERO } from '../util/money.js';
@@ -83,6 +83,8 @@ interface OpenUnlock {
   lastFundingTime: number;
   beta: number;
   notional: number;
+  /** вихід, призначений за закриттям попереднього дня (стоп пари або фандинг) */
+  pendingExit: HoldExit | null;
 }
 
 function fundingBetween(rates: FundingRate[] | undefined, from: number, to: number): FundingRate[] {
@@ -203,7 +205,7 @@ export function simulateUnlock(args: {
         qty,
         entry: altFill,
         entryTime: d,
-        stop: stopPriceShort(altFill, it.stopPct),
+        stop: stopPriceShort(altFill, it.exchangeStopPct),
         exitDay: it.exitDay,
         btcQty,
         btcEntry: btcFill,
@@ -213,6 +215,7 @@ export function simulateUnlock(args: {
         lastFundingTime: d,
         beta: it.beta,
         notional: it.shortNotional,
+        pendingExit: null,
       });
     }
 
@@ -221,12 +224,17 @@ export function simulateUnlock(args: {
       const s = market.perps.get(pos.symbol)!;
       const c = candleAt(s, d);
       if (!c) continue; // пропуск: нічого не робимо
+      // Консервативно (ТЗ): якщо в цій свічці і біржовий стоп, і вихід — рахуємо стоп.
       const stopHit = c.high >= pos.stop;
       if (stopHit) {
         // стоп не гарантує ціни: при гепі вище стопу — виконання по відкриттю
         const px = Math.max(c.open, pos.stop);
         const btcPx = btcC ? btcC.close : pos.btcEntry;
-        close(pos, px, btcPx, d + 12 * HOUR_MS, 'stop');
+        close(pos, px, btcPx, d + 12 * HOUR_MS, p.stopMode === 'alt' ? 'stop' : 'emergency-stop');
+        continue;
+      }
+      if (pos.pendingExit) {
+        close(pos, c.open, btcC ? btcC.open : pos.btcEntry, d, pos.pendingExit);
         continue;
       }
       if (d >= pos.exitDay) {
@@ -259,6 +267,19 @@ export function simulateUnlock(args: {
       const c = candleAt(market.perps.get(pos.symbol)!, d);
       const altPx = c ? c.close : pos.entry;
       const btcPx = btcC ? btcC.close : pos.btcEntry;
+      // перевірка пари й фандингу за закриттям дня → вихід на відкритті наступного
+      if (c && btcC && !pos.pendingExit) {
+        pos.pendingExit = holdCheck({
+          entry: pos.entry,
+          qty: pos.qty.toNumber(),
+          btcEntry: pos.btcEntry,
+          btcQty: pos.btcQty.toNumber(),
+          altClose: c.close,
+          btcClose: btcC.close,
+          fundingToday: fundingBetween(market.funding.get(pos.symbol), d - 1, d + DAY_MS - 1),
+          params: p,
+        });
+      }
       unreal = unreal
         .plus(pos.qty.mul(D(pos.entry).minus(altPx)))
         .plus(pos.btcQty.mul(D(btcPx).minus(pos.btcEntry)))
@@ -303,7 +324,7 @@ interface Holding {
 export function simulateTrend(args: {
   spot: Map<string, Series>;
   btc: Series;
-  params: TrendParams & Pick<TrendConfig, 'rebalanceMinChangePct' | 'rebalanceMinUsd' | 'emergencyStopPct'>;
+  params: TrendParams & Pick<TrendConfig, 'rebalanceMinChangePct' | 'rebalanceMinPctOfCapital' | 'emergencyStopPct'>;
   costs: TrendConfig['costs'];
   capital: number;
   from: number;
@@ -481,7 +502,7 @@ export function simulateTrend(args: {
       for (const [sym, w] of targets) {
         const targetUsd = w * eq.toNumber();
         const curUsd = (curW.get(sym) ?? 0) * eq.toNumber();
-        if (needsRebalance(curUsd, targetUsd, p.rebalanceMinChangePct, p.rebalanceMinUsd)) orders.set(sym, targetUsd);
+        if (needsRebalance(curUsd, targetUsd, p.rebalanceMinChangePct, (p.rebalanceMinPctOfCapital / 100) * eq.toNumber())) orders.set(sym, targetUsd);
       }
       if (orders.size) pending.set(d + (1 + delay) * DAY_MS, orders);
     }

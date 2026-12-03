@@ -17,6 +17,10 @@ export type UnlockParams = Pick<
   | 'entryDaysBefore'
   | 'exitDaysAfter'
   | 'stopPct'
+  | 'stopMode'
+  | 'spreadStopPct'
+  | 'emergencyStopPct'
+  | 'maxFundingDuringHoldPct'
   | 'betaLookbackDays'
   | 'minHistoryDays'
   | 'minAvgDailyQuoteVolume'
@@ -39,7 +43,8 @@ export interface UnlockEntryIntent {
   shortNotional: number;
   hedgeNotional: number;
   beta: number;
-  stopPct: number;
+  /** відстань біржового стопу на альті, % (у режимі spread — аварійний стоп) */
+  exchangeStopPct: number;
   exitDay: number;
 }
 
@@ -52,6 +57,7 @@ export type RejectReason =
   | 'max-concurrent'
   | 'already-open'
   | 'liquidation-too-close'
+  | 'exit-before-entry'
   | 'gap';
 
 /** Підтримувальна маржа для оцінки ціни ліквідації (консервативно; реальну беремо з біржі). */
@@ -66,11 +72,54 @@ export function entryFillDay(ev: UnlockEvent, p: Pick<UnlockParams, 'entryDaysBe
   return dayStart(ev.time) - p.entryDaysBefore * DAY_MS;
 }
 
-/** Перший день, на відкритті якого минуло >= exitDaysAfter діб від події. */
+/**
+ * День виходу (на відкритті).
+ *  exitDaysAfter >= 0: перше відкриття, коли від події минуло >= N діб (тобто вже ПІСЛЯ розблокування);
+ *  exitDaysAfter < 0: відкриття дня за |N| діб до дня події (вихід ДО розблокування).
+ */
 export function exitFillDay(ev: UnlockEvent, p: Pick<UnlockParams, 'exitDaysAfter'>): number {
+  if (p.exitDaysAfter < 0) return dayStart(ev.time) + p.exitDaysAfter * DAY_MS;
   const t = ev.time + p.exitDaysAfter * DAY_MS;
   const d = dayStart(t);
   return d === t ? d : d + DAY_MS;
+}
+
+/** Стоп, що стоїть на біржі на альткоїні (reduce-only). */
+export function exchangeStopPct(p: Pick<UnlockParams, 'stopMode' | 'stopPct' | 'emergencyStopPct'>): number {
+  return p.stopMode === 'alt' ? p.stopPct : p.emergencyStopPct;
+}
+
+/** Відстань до стопу, від якої рахується розмір позиції. */
+export function sizingStopPct(p: Pick<UnlockParams, 'stopMode' | 'stopPct' | 'spreadStopPct'>): number {
+  return p.stopMode === 'alt' ? p.stopPct : p.spreadStopPct;
+}
+
+export type HoldExit = 'spread-stop' | 'funding';
+
+/**
+ * Перевірка відкритої пари за закриттям дня (однаково в бектесті й live):
+ *  - spread: результат пари (шорт альта + лонг BTC) впав нижче −spreadStopPct% від розміру шорту;
+ *  - funding: за добу шорт хоч раз платив фандинг вище порогу (позиція «задавлена»).
+ * Вихід — на відкритті наступного дня.
+ */
+export function holdCheck(args: {
+  entry: number;
+  qty: number;
+  btcEntry: number;
+  btcQty: number;
+  altClose: number;
+  btcClose: number;
+  /** ставки фандингу альта, виплачені за цю добу */
+  fundingToday: FundingRate[];
+  params: Pick<UnlockParams, 'stopMode' | 'spreadStopPct' | 'maxFundingDuringHoldPct'>;
+}): HoldExit | null {
+  const p = args.params;
+  if (p.stopMode === 'spread') {
+    const pair = args.qty * (args.entry - args.altClose) + args.btcQty * (args.btcClose - args.btcEntry);
+    if (pair <= -(p.spreadStopPct / 100) * args.qty * args.entry) return 'spread-stop';
+  }
+  if (args.fundingToday.some((r) => -r.rate * 100 > p.maxFundingDuringHoldPct)) return 'funding';
+  return null;
 }
 
 /** Оцінка ціни ліквідації ізольованого шорту. */
@@ -84,9 +133,9 @@ export function liquidationOk(entry: number, stopPct: number, liqPrice: number):
   return liqPrice - entry >= 2 * stopDist;
 }
 
-export function positionSize(capital: number, p: Pick<UnlockParams, 'riskPerTradePct' | 'stopPct'>): number {
+export function positionSize(capital: number, p: Pick<UnlockParams, 'riskPerTradePct' | 'stopMode' | 'stopPct' | 'spreadStopPct'>): number {
   const risk = capital * (p.riskPerTradePct / 100);
-  return risk / (p.stopPct / 100);
+  return risk / (sizingStopPct(p) / 100);
 }
 
 /**
@@ -153,8 +202,12 @@ export function selectEntries(args: {
       reject('no-beta');
       continue;
     }
+    if (exitFillDay(ev, p) <= args.fillDay) {
+      reject('exit-before-entry');
+      continue;
+    }
     const ref = candleAt(s, t)!.close;
-    if (!liquidationOk(ref, p.stopPct, liquidationPriceShort(ref, p.leverage))) {
+    if (!liquidationOk(ref, exchangeStopPct(p), liquidationPriceShort(ref, p.leverage))) {
       reject('liquidation-too-close');
       continue;
     }
@@ -169,7 +222,7 @@ export function selectEntries(args: {
       shortNotional,
       hedgeNotional: b * shortNotional,
       beta: b,
-      stopPct: p.stopPct,
+      exchangeStopPct: exchangeStopPct(p),
       exitDay: exitFillDay(ev, p),
     });
     taken.add(ev.symbol);

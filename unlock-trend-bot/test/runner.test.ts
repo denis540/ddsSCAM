@@ -30,7 +30,11 @@ class FakeMd {
     if (p === undefined) throw new Error(`no price ${s}`);
     return { price: p, time: Date.now() };
   }
-  async klines(): Promise<Candle[]> {
+  candles = new Map<string, Candle[]>();
+  async klines(s: string): Promise<Candle[]> {
+    return this.candles.get(s) ?? [];
+  }
+  async fundingHistory() {
     return [];
   }
   async lastFundingRate() {
@@ -69,20 +73,40 @@ describe('paper-раннер', () => {
   it('A: шорт + стоп reduce-only + хедж BTC; стоп спрацював → хедж закрито, угода записана', async () => {
     const { md, futures, runner, store } = setup();
     await runner.start();
-    await runner.openUnlock('ALTUSDT', 266.67, 1.2, 15, Date.now() + 10 * 86400000, Date.now());
+    await runner.openUnlock('ALTUSDT', 266.67, 1.2, 20, Date.now() + 10 * 86400000, Date.now());
     const pos = await futures.positions();
     expect(pos.find((p) => p.symbol === 'ALTUSDT')!.qty).toBeCloseTo(-26.667, 3);
     expect(pos.find((p) => p.symbol === 'BTCUSDT')!.qty).toBeCloseTo((1.2 * 266.67) / 100, 6);
     expect((await futures.openOrders()).map((o) => [o.symbol, o.type])).toEqual([['ALTUSDT', 'STOP_MARKET']]);
     expect(await runner.reconcile()).toEqual([]);
 
-    md.prices.set('ALTUSDT', 11.6); // +16% → стоп
+    md.prices.set('ALTUSDT', 11.6); // +16%: нижче аварійного стопу (+20%) — тримаємо
+    await futures.checkStops();
+    await runner.monitorUnlock();
+    expect(store.state.unlock.positions).toHaveLength(1);
+    md.prices.set('ALTUSDT', 12.2); // +22% → аварійний стоп на біржі
     await futures.checkStops();
     await runner.monitorUnlock();
     expect(store.state.unlock.positions).toHaveLength(0);
     expect(await futures.positions()).toEqual([]);
-    expect(store.state.trades[0]!.reason).toBe('stop');
+    expect(store.state.trades[0]!.reason).toBe('emergency-stop');
     expect(store.state.trades[0]!.net).toBeLessThan(-40);
+  });
+
+  it('A: щоденна перевірка пари за закриттям (як у бектесті) закриває позицію', async () => {
+    const { md, runner, store } = setup();
+    await runner.start();
+    const day = 86_400_000;
+    const today = Math.floor(Date.now() / day) * day;
+    const t = today - day;
+    await runner.openUnlock('ALTUSDT', 300, 1, 20, today + 10 * day, today + 12 * day);
+    const c = (o: number, close: number) => ({ openTime: o, open: close, high: close, low: close, close, volume: 1, quoteVolume: 1 });
+    md.candles.set('ALTUSDT', [c(t, 11.7)]); // +17% проти рівного BTC
+    md.candles.set('BTCUSDT', [c(t, 100)]);
+    md.prices.set('ALTUSDT', 11.7);
+    await runner.dailyUnlock(t, today);
+    expect(store.state.unlock.positions).toHaveLength(0);
+    expect(store.state.trades[0]!.reason).toBe('spread-stop');
   });
 
   it('звірка ловить розбіжність і зупиняє торгівлю', async () => {

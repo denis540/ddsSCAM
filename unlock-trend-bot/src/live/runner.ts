@@ -3,12 +3,12 @@
  * Сигнали рахуються ТИМ САМИМ кодом, що й у бектесті (strategies/*.ts), за закритою денною свічкою.
  */
 import type { Config } from '../config.js';
-import { buildSeries } from '../data/load.js';
+import { buildSeries, candleAt } from '../data/load.js';
 import type { FuturesApi, SpotApi } from '../exchange/types.js';
 import { PaperFutures, PaperSpot } from '../exchange/paper.js';
 import { HARD_LIMITS, RiskManager } from '../risk.js';
 import { selectUniverse, targetWeights, needsRebalance, universeAsOf, ModelCache } from '../strategies/trend.js';
-import { entryFillDay, selectEntries, stopPriceShort, liquidationPriceShort, type UnlockMarket } from '../strategies/unlock.js';
+import { entryFillDay, holdCheck, selectEntries, stopPriceShort, liquidationPriceShort, type UnlockMarket } from '../strategies/unlock.js';
 import type { FundingRate, Series, UnlockEvent } from '../types.js';
 import { log } from '../util/log.js';
 import { DAY_MS, dayStart, isoDay } from '../util/time.js';
@@ -187,8 +187,30 @@ export class Runner {
   async dailyUnlock(t: number, today: number): Promise<void> {
     const u = this.d.cfg.strategies.unlock;
     const st = this.d.store.state.unlock;
-    // 1) виходи за правилом
-    for (const p of [...st.positions]) if (today >= p.exitDay) await this.closeUnlock(p, 'rule');
+    // 1) виходи: за правилом, а також стоп пари / фандинг за закриттям дня t (як у бектесті)
+    if (st.positions.length) {
+      const btcS = await this.seriesFutures(u.hedgeSymbol, 5);
+      for (const p of [...st.positions]) {
+        if (today >= p.exitDay) {
+          await this.closeUnlock(p, 'rule');
+          continue;
+        }
+        const altC = candleAt(await this.seriesFutures(p.symbol, 5), t);
+        const btcC = candleAt(btcS, t);
+        if (!altC || !btcC) continue;
+        const reason = holdCheck({
+          entry: p.entry,
+          qty: p.qty,
+          btcEntry: p.btcEntry,
+          btcQty: p.btcQty,
+          altClose: altC.close,
+          btcClose: btcC.close,
+          fundingToday: (await this.d.futures.fundingHistory(p.symbol, t)).filter((r) => r.time < t + DAY_MS),
+          params: u,
+        });
+        if (reason) await this.closeUnlock(p, reason);
+      }
+    }
 
     // 2) входи
     const due = this.d.events.filter((e) => entryFillDay(e, u) === today);
@@ -220,10 +242,11 @@ export class Runner {
     for (const r of rejected) log.info(`A: ${r.event.symbol} відхилено (${r.reason})`);
     for (const it of intents) {
       if (!this.entryAllowed('unlock')) break;
-      await this.openUnlock(it.symbol, it.shortNotional, it.beta, it.stopPct, it.exitDay, it.event.time);
+      await this.openUnlock(it.symbol, it.shortNotional, it.beta, it.exchangeStopPct, it.exitDay, it.event.time);
     }
   }
 
+  /** stopPct — відстань біржового стопу на альті (у режимі spread — аварійний стоп). */
   async openUnlock(symbol: string, notional: number, beta: number, stopPct: number, exitDay: number, eventTime: number): Promise<void> {
     const u = this.d.cfg.strategies.unlock;
     const f = this.d.futures;
@@ -341,7 +364,9 @@ export class Runner {
     if (!st.positions.length) return;
     const live = await this.d.futures.positions();
     for (const p of [...st.positions]) {
-      if (!live.some((x) => x.symbol === p.symbol && x.qty < 0)) await this.closeUnlock(p, 'stop');
+      if (!live.some((x) => x.symbol === p.symbol && x.qty < 0)) {
+        await this.closeUnlock(p, this.d.cfg.strategies.unlock.stopMode === 'alt' ? 'stop' : 'emergency-stop');
+      }
     }
   }
 
@@ -387,7 +412,8 @@ export class Runner {
     for (const [sym, w] of targets) {
       const curUsd = (cur.get(sym) ?? 0) * equity;
       const tgtUsd = w * equity;
-      if (needsRebalance(curUsd, tgtUsd, cfgT.rebalanceMinChangePct, cfgT.rebalanceMinUsd)) orders.push([sym, curUsd, tgtUsd]);
+      const minUsd = Math.max((cfgT.rebalanceMinPctOfCapital / 100) * equity, (await this.d.spot.rules(sym)).minNotional);
+      if (needsRebalance(curUsd, tgtUsd, cfgT.rebalanceMinChangePct, minUsd)) orders.push([sym, curUsd, tgtUsd]);
     }
     // спершу продажі
     for (const [sym, curUsd, tgtUsd] of orders.filter(([, c, x]) => x < c)) await this.trendSell(sym, curUsd, tgtUsd);

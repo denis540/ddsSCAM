@@ -5,8 +5,10 @@
   "scripts": {
     "download": "tsx src/cli.ts download",
     "funding": "tsx src/cli.ts funding",
+    "event-study": "tsx src/cli.ts event-study",
     "backtest": "tsx src/cli.ts backtest",
     "research": "tsx src/cli.ts research",
+    "preflight": "tsx src/cli.ts preflight",
     "paper": "tsx src/cli.ts run --mode paper",
     "testnet": "tsx src/cli.ts run --mode testnet",
     "live": "tsx src/cli.ts run --mode live",

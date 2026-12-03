@@ -3,7 +3,7 @@
  * Перед live усі типи ордерів (особливо стоп-ордери ф'ючерсів) перевірити на testnet — етап 4.
  */
 import { createHmac } from 'node:crypto';
-import type { Candle } from '../types.js';
+import type { Candle, FundingRate } from '../types.js';
 import { floorToStep, roundToTick } from '../util/money.js';
 import { log } from '../util/log.js';
 import { toMs } from '../util/time.js';
@@ -201,20 +201,50 @@ export class BinanceFutures implements FuturesApi {
     };
   }
 
+  /**
+   * Стоп reduce-only (closePosition) через Algo API.
+   * З грудня 2025 Binance не приймає умовні ордери (STOP_MARKET тощо) на /fapi/v1/order
+   * (помилка -4120 STOP_ORDER_SWITCH_ALGO); їх треба слати на POST /fapi/v1/algoOrder з algoType=CONDITIONAL.
+   */
   async stopMarket(symbol: string, side: OrderSide, stopPrice: number): Promise<{ orderId: string }> {
     const rules = await this.rules(symbol);
-    const sp = roundToTick(stopPrice, rules.tickSize, side === 'BUY' ? 'up' : 'down');
+    const tp = roundToTick(stopPrice, rules.tickSize, side === 'BUY' ? 'up' : 'down');
     const r = (await this.rest.request(
       'POST',
-      '/fapi/v1/order',
-      { symbol, side, type: 'STOP_MARKET', stopPrice: sp.toString(), closePosition: true, workingType: 'MARK_PRICE', priceProtect: true },
+      '/fapi/v1/algoOrder',
+      {
+        algoType: 'CONDITIONAL',
+        symbol,
+        side,
+        type: 'STOP_MARKET',
+        triggerPrice: tp.toString(),
+        closePosition: 'true',
+        workingType: 'MARK_PRICE',
+        priceProtect: 'true',
+      },
       true,
-    )) as { orderId: number };
-    return { orderId: String(r.orderId) };
+    )) as { algoId: number };
+    return { orderId: `algo-${r.algoId}` };
   }
 
+  /** Скасовує і звичайні, і умовні (algo) ордери символу. */
   async cancelAll(symbol: string): Promise<void> {
     await this.rest.request('DELETE', '/fapi/v1/allOpenOrders', { symbol }, true);
+    await this.rest.request('DELETE', '/fapi/v1/algoOpenOrders', { symbol }, true);
+  }
+
+  async fundingHistory(symbol: string, startTime: number): Promise<FundingRate[]> {
+    const rows = (await this.rest.request('GET', '/fapi/v1/fundingRate', { symbol, startTime, limit: 100 }, false)) as Array<{
+      fundingTime: number;
+      fundingRate: string;
+    }>;
+    return rows.map((r) => ({ time: toMs(Number(r.fundingTime)), rate: Number(r.fundingRate) }));
+  }
+
+  /** Чи увімкнено режим хеджу (dualSidePosition). Бот працює лише в one-way режимі. */
+  async hedgeModeEnabled(): Promise<boolean> {
+    const r = (await this.rest.request('GET', '/fapi/v1/positionSide/dual', {}, true)) as { dualSidePosition: boolean };
+    return r.dualSidePosition;
   }
 
   async positions(): Promise<FuturesPosition[]> {
@@ -245,7 +275,18 @@ export class BinanceFutures implements FuturesApi {
       stopPrice: string;
       origQty: string;
     }>;
-    return rows.map((r) => ({ orderId: String(r.orderId), symbol: r.symbol, side: r.side, type: r.type, stopPrice: Number(r.stopPrice), qty: Number(r.origQty) }));
+    const algo = (await this.rest.request('GET', '/fapi/v1/openAlgoOrders', {}, true)) as Array<{
+      algoId: number;
+      symbol: string;
+      side: OrderSide;
+      orderType: string;
+      triggerPrice: string;
+      quantity: string;
+    }>;
+    return [
+      ...rows.map((r) => ({ orderId: String(r.orderId), symbol: r.symbol, side: r.side, type: r.type, stopPrice: Number(r.stopPrice), qty: Number(r.origQty) })),
+      ...algo.map((r) => ({ orderId: `algo-${r.algoId}`, symbol: r.symbol, side: r.side, type: r.orderType, stopPrice: Number(r.triggerPrice), qty: Number(r.quantity) })),
+    ];
   }
 
   async balanceUsdt(): Promise<number> {
@@ -388,6 +429,20 @@ export class BinanceSpot implements SpotApi {
     const b = r.balances.find((x) => x.asset === asset);
     return b ? Number(b.free) + Number(b.locked) : 0;
   }
+}
+
+export interface ApiRestrictions {
+  ipRestrict: boolean;
+  enableWithdrawals: boolean;
+  enableFutures: boolean;
+  enableSpotAndMarginTrading: boolean;
+}
+
+/** Права API-ключа (лише mainnet): GET /sapi/v1/account/apiRestrictions */
+export async function apiRestrictions(keys: Keys): Promise<ApiRestrictions> {
+  const rest = new Rest(URLS.live.spot, keys);
+  await rest.syncTime('/api/v3/time');
+  return (await rest.request('GET', '/sapi/v1/account/apiRestrictions', {}, true)) as ApiRestrictions;
 }
 
 export function publicClients(): { futures: BinanceFutures; spot: BinanceSpot } {

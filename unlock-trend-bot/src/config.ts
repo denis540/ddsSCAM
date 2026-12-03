@@ -15,8 +15,15 @@ export const UnlockConfigSchema = z.object({
   minUnlockPctOfSupply: pct,
   categories: z.array(category).min(1),
   entryDaysBefore: z.number().int().positive(),
-  exitDaysAfter: z.number().int().nonnegative(),
+  /** від'ємне значення = вихід ДО події */
+  exitDaysAfter: z.number().int().min(-14).max(30),
+  /** alt — стоп на ціні альта (як у ТЗ); spread — стоп за результатом пари + аварійний стоп на біржі */
+  stopMode: z.enum(['alt', 'spread']),
   stopPct: z.number().positive().max(50),
+  spreadStopPct: z.number().positive().max(50),
+  emergencyStopPct: z.number().positive().max(50),
+  /** вихід, якщо під час утримання шорт платить фандинг вище цього порогу за одну виплату, % */
+  maxFundingDuringHoldPct: z.number().positive(),
   betaLookbackDays: z.number().int().min(10),
   minHistoryDays: z.number().int().nonnegative(),
   minAvgDailyQuoteVolume: z.number().nonnegative(),
@@ -28,11 +35,12 @@ export const UnlockConfigSchema = z.object({
   hedgeRetries: z.number().int().min(1).max(10),
   costs: z.object({ feePct: pct, altSlippagePct: pct, btcSlippagePct: pct }),
   grid: z.object({
-    minUnlockPctOfSupply: z.array(pct).min(1),
-    entryDaysBefore: z.array(z.number().int().positive()).min(1),
-    exitDaysAfter: z.array(z.number().int().nonnegative()).min(1),
-    stopPct: z.array(z.number().positive()).min(1),
-    categories: z.array(z.array(category).min(1)).min(1),
+    minUnlockPctOfSupply: z.array(pct).min(1).optional(),
+    entryDaysBefore: z.array(z.number().int().positive()).min(1).optional(),
+    exitDaysAfter: z.array(z.number().int().min(-14)).min(1).optional(),
+    stopPct: z.array(z.number().positive()).min(1).optional(),
+    spreadStopPct: z.array(z.number().positive()).min(1).optional(),
+    categories: z.array(z.array(category).min(1)).min(1).optional(),
   }),
 });
 
@@ -48,17 +56,21 @@ export const TrendConfigSchema = z.object({
   universeSize: z.number().int().positive(),
   universeLookbackDays: z.number().int().positive(),
   rebalanceMinChangePct: pct,
-  rebalanceMinUsd: pct,
+  /** мінімальна угода, % капіталу стратегії ($50 при $4 000 = 1,25%) */
+  rebalanceMinPctOfCapital: pct,
+  /** lowHalf — вихід нижче мінімуму N/2 днів (ТЗ); midTrail — трейлінг від середини каналу (як у SFI) */
+  exitRule: z.enum(['lowHalf', 'midTrail']),
   emergencyStopPct: z.number().positive().max(90),
   btcFilter: z.boolean(),
   btcFilterSma: z.number().int().positive(),
   breakoutSource: z.enum(['close', 'highlow']),
   costs: z.object({ feePct: pct, slippagePct: pct }),
   grid: z.object({
-    windows: z.array(z.array(z.number().int().min(2)).min(1)).min(1),
-    riskPerAtrPct: z.array(z.number().positive()).min(1),
-    maxPerCoinPct: z.array(z.number().positive()).min(1),
-    btcFilter: z.array(z.boolean()).min(1),
+    windows: z.array(z.array(z.number().int().min(2)).min(1)).min(1).optional(),
+    riskPerAtrPct: z.array(z.number().positive()).min(1).optional(),
+    maxPerCoinPct: z.array(z.number().positive()).min(1).optional(),
+    btcFilter: z.array(z.boolean()).min(1).optional(),
+    exitRule: z.array(z.enum(['lowHalf', 'midTrail'])).min(1).optional(),
   }),
 });
 
@@ -99,11 +111,20 @@ export function parseConfig(raw: unknown): Config {
     throw new Error(`config.yaml невалідний:\n${msg}`);
   }
   const cfg = res.data;
+  const u = cfg.strategies.unlock;
+  if (u.leverage > 1 && !liquidationFits(u.leverage, u.stopMode === 'alt' ? u.stopPct : u.emergencyStopPct)) {
+    throw new Error('config.yaml: при такому плечі ліквідація ближча за 2× біржовий стоп');
+  }
   const p = cfg.periods.unlock;
   if (p.trainFraction + p.validationFraction >= 1) {
     throw new Error('config.yaml: trainFraction + validationFraction має бути < 1 (решта — holdout)');
   }
   return cfg;
+}
+
+/** ліквідація ізольованого шорту ≈ +(1/плече − 1%) має бути не ближче за 2× стоп */
+function liquidationFits(leverage: number, stopPct: number): boolean {
+  return (1 / leverage - 0.01) * 100 >= 2 * stopPct;
 }
 
 export function loadConfig(path = 'config.yaml'): Config {
